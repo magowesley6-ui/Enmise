@@ -58,6 +58,20 @@ jobs:
           "ANYDESK_ID=$id" >> $env:GITHUB_ENV
           Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID iniciou | AnyDesk $id"
 
+      - name: Preparar navegador
+        shell: pwsh
+        run: |
+          # desliga o bloqueio de sites do Windows Server (IE ESC)
+          foreach ($g in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}','{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\$g" -Name IsInstalled -Value 0 -Force
+          }
+          # Chrome já traz os codecs de vídeo da web
+          choco install googlechrome -y --no-progress
+          # liga o serviço de áudio
+          Set-Service audiosrv -StartupType Automatic
+          Start-Service audiosrv
+          exit 0
+
       - name: Manter ligado
         shell: pwsh
         run: |
