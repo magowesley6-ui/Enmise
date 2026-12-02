@@ -14,11 +14,11 @@ jobs:
         env:
           AD_PW: ${{ secrets.ANYDESK_PASSWORD }}
         run: |
+          New-Item -ItemType Directory -Force -Path "C:\Jogos" | Out-Null
           if (-not $env:AD_PW) {
             Write-Error "Crie o secret ANYDESK_PASSWORD (Settings > Secrets and variables > Actions)"
             exit 1
           }
-          New-Item -ItemType Directory -Force -Path "C:\Jogos" | Out-Null
 
       - name: Restaurar checkpoint
         uses: actions/cache/restore@v4
@@ -74,13 +74,13 @@ jobs:
           }
 
       - name: Registrar fim
-        if: always()
+        if: always() && env.ANYDESK_ID != ''
         shell: pwsh
         run: |
           Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID terminou"
 
       - name: Salvar checkpoint
-        if: always()
+        if: always() && env.ANYDESK_ID != ''
         uses: actions/cache/save@v4
         with:
           path: |
