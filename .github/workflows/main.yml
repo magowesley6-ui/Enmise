@@ -1,107 +1,361 @@
+# ============================================
+#  PC Virtual (Windows + AnyDesk)
+#  Créditos: ExtNoBrasil
+# ============================================
 name: PC Virtual
-
 on:
   workflow_dispatch:
-
+    inputs:
+      senha:
+        description: "Senha (12+ caracteres, com maiúscula, minúscula, número e símbolo). Vazio = usa o secret ANYDESK_PASSWORD"
+        required: false
+        default: ""
+      religar:
+        description: "Religar sozinho quando acabar o tempo"
+        type: boolean
+        default: true
+permissions:
+  contents: read
 jobs:
   pc:
     runs-on: windows-latest
     timeout-minutes: 355
-
+    env:
+      AD_PW: ${{ secrets.ANYDESK_PASSWORD || inputs.senha }}
     steps:
-      - name: Checar senha do AnyDesk
+      - name: Preparar
         shell: pwsh
-        env:
-          AD_PW: ${{ secrets.ANYDESK_PASSWORD }}
         run: |
-          New-Item -ItemType Directory -Force -Path "C:\Jogos" | Out-Null
+          Write-Host "::add-mask::$env:AD_PW"
+          New-Item -ItemType Directory -Force -Path "C:\Jogos","C:\Backup" | Out-Null
           if (-not $env:AD_PW) {
-            Write-Error "Crie o secret ANYDESK_PASSWORD (Settings > Secrets and variables > Actions)"
+            Write-Error "Sem senha: digite no campo 'senha' ao rodar, ou crie o secret ANYDESK_PASSWORD"
             exit 1
           }
-
+          if ($env:AD_PW.Length -lt 12) {
+            Write-Error "Senha curta demais: use 12+ caracteres com maiúscula, minúscula, número e símbolo"
+            exit 1
+          }
+          [DateTimeOffset]::UtcNow.AddMinutes(330).ToUnixTimeSeconds() | Set-Content C:\prazo.txt
+      - name: Otimizar Windows
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name Win32PrioritySeparation -Value 38 -ErrorAction SilentlyContinue
+          foreach ($s in 'wuauserv','UsoSvc','SysMain','WSearch','DiagTrack','Spooler','WerSvc','DoSvc','MapsBroker') {
+            Stop-Service -Name $s -Force -ErrorAction SilentlyContinue
+            Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+          powercfg /setactive SCHEME_MIN
+          powercfg /change monitor-timeout-ac 0
+          powercfg /change standby-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          $global:LASTEXITCODE = 0
+          exit 0
       - name: Restaurar checkpoint
+        timeout-minutes: 3
+        continue-on-error: true
         uses: actions/cache/restore@v4
         with:
-          path: |
-            C:\Jogos
-            C:\Users\runneradmin\Desktop
-            C:\Users\runneradmin\Documents
-            C:\Users\runneradmin\Downloads
-            C:\ProgramData\AnyDesk
+          path: C:\Backup
           key: estado-nunca-bate
           restore-keys: |
             estado-
-
+      - name: Devolver arquivos
+        shell: pwsh
+        run: |
+          if (Test-Path 'C:\Backup\Jogos') { robocopy 'C:\Backup\Jogos' 'C:\Jogos' /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null }
+          $global:LASTEXITCODE = 0
+          exit 0
+      - name: Baixar instaladores
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force -Path "C:\Instaladores" | Out-Null
+          $j1 = Start-Job { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://download.anydesk.com/AnyDesk.exe' -OutFile 'C:\Instaladores\AnyDesk.exe' }
+          $j2 = Start-Job { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' -OutFile 'C:\Instaladores\chrome.msi' }
+          Wait-Job $j1, $j2 | Receive-Job -ErrorAction SilentlyContinue
+          if (-not (Test-Path 'C:\Instaladores\AnyDesk.exe')) {
+            Write-Error "Não consegui baixar o AnyDesk"
+            exit 1
+          }
+          exit 0
+      - name: Criar usuário do Windows
+        shell: pwsh
+        run: |
+          try {
+            $sec = ConvertTo-SecureString $env:AD_PW -AsPlainText -Force
+            if (Get-LocalUser -Name "Skyro" -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name "Skyro" -Password $sec
+            } else {
+              New-LocalUser -Name "Skyro" -Password $sec -AccountNeverExpires -PasswordNeverExpires | Out-Null
+            }
+            Add-LocalGroupMember -Group "Administrators" -Member "Skyro" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Falha ao criar o usuário (senha fraca demais?): $($_.Exception.Message)"
+            exit 1
+          }
+      - name: Perfil do Skyro
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sid = (Get-LocalUser -Name 'Skyro').SID.Value
+          Add-Type -Namespace W -Name UP -MemberDefinition '[DllImport("userenv.dll", CharSet=CharSet.Unicode)] public static extern int CreateProfile([MarshalAs(UnmanagedType.LPWStr)] string sid, [MarshalAs(UnmanagedType.LPWStr)] string user, [Out] System.Text.StringBuilder path, uint cch);'
+          $sb = New-Object System.Text.StringBuilder 260
+          $hr = [W.UP]::CreateProfile($sid, 'Skyro', $sb, 260)
+          Write-Host "Perfil criado: $($sb.ToString()) (código $hr)"
+          foreach ($p in 'Desktop','Documentos','Downloads') {
+            New-Item -ItemType Directory -Force -Path "C:\Jogos\$p" | Out-Null
+          }
+          $base = 'C:\Jogos\_perfil'
+          if (Test-Path "$base\AppData") {
+            robocopy "$base\AppData\Roaming" 'C:\Users\Skyro\AppData\Roaming' /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+            robocopy "$base\AppData\Local" 'C:\Users\Skyro\AppData\Local' /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+            Write-Host "Configurações do Skyro restauradas"
+          }
+          reg load HKU\SkyroTmp C:\Users\Skyro\NTUSER.DAT | Out-Null
+          foreach ($f in Get-ChildItem "$base\reg_*.reg" -ErrorAction SilentlyContinue) {
+            $tmp = "$env:TEMP\$($f.Name)"
+            $t = Get-Content $f.FullName -Raw -Encoding Unicode
+            $t = $t -replace 'HKEY_USERS\\S-1-5-21-[0-9-]+', 'HKEY_USERS\SkyroTmp'
+            Set-Content -Path $tmp -Value $t -Encoding Unicode
+            reg import $tmp 2>&1 | Out-Null
+          }
+          $k = 'HKU\SkyroTmp\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+          reg add $k /v Desktop /t REG_EXPAND_SZ /d C:\Jogos\Desktop /f | Out-Null
+          reg add $k /v Personal /t REG_EXPAND_SZ /d C:\Jogos\Documentos /f | Out-Null
+          reg add $k /v '{374DE290-123F-4565-9164-39C4925E467B}' /t REG_EXPAND_SZ /d C:\Jogos\Downloads /f | Out-Null
+          reg add 'HKU\SkyroTmp\Control Panel\Desktop' /v ScreenSaveActive /t REG_SZ /d 0 /f | Out-Null
+          reg add 'HKU\SkyroTmp\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' /v EnableTransparency /t REG_DWORD /d 0 /f | Out-Null
+          reg add 'HKU\SkyroTmp\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' /v VisualFXSetting /t REG_DWORD /d 2 /f | Out-Null
+          reg add 'HKU\SkyroTmp\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' /v TaskbarAnimations /t REG_DWORD /d 0 /f | Out-Null
+          reg add 'HKU\SkyroTmp\Control Panel\Desktop\WindowMetrics' /v MinAnimate /t REG_SZ /d 0 /f | Out-Null
+          reg add 'HKU\SkyroTmp\Control Panel\Desktop' /v UserPreferencesMask /t REG_BINARY /d 9012038010000000 /f | Out-Null
+          reg add 'HKU\SkyroTmp\Control Panel\Desktop' /v DragFullWindows /t REG_SZ /d 0 /f | Out-Null
+          [gc]::Collect()
+          Start-Sleep -Seconds 2
+          reg unload HKU\SkyroTmp | Out-Null
+          $global:LASTEXITCODE = 0
+          exit 0
       - name: Instalar AnyDesk
         shell: pwsh
-        env:
-          AD_PW: ${{ secrets.ANYDESK_PASSWORD }}
         run: |
           $exe = "C:\AnyDesk\AnyDesk.exe"
-          New-Item -ItemType Directory -Force -Path "C:\AnyDesk" | Out-Null
-          Invoke-WebRequest -Uri "https://download.anydesk.com/AnyDesk.exe" -OutFile $exe
-
-          Start-Process $exe -ArgumentList '--install "C:\AnyDesk" --start-with-win --silent' -Wait
-          Start-Sleep -Seconds 15
-
-          # senha de acesso sem confirmação (acesso não supervisionado)
-          $env:AD_PW | & $exe --set-password
-
-          $id = $null
-          for ($i = 0; $i -lt 12 -and -not $id; $i++) {
-            $id = (& $exe --get-id | Out-String).Trim()
-            if (-not $id) { Start-Sleep -Seconds 5 }
+          Start-Process "C:\Instaladores\AnyDesk.exe" -ArgumentList '--install "C:\AnyDesk" --start-with-win --silent' -Wait
+          $conf = "C:\ProgramData\AnyDesk\system.conf"
+          $pronto = $false
+          for ($i = 0; $i -lt 24 -and -not $pronto; $i++) {
+            $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+            if ($svc -and (Test-Path $conf)) { $pronto = $true } else {
+              Write-Host "Aguardando instalação do AnyDesk... ($($i+1))"
+              Start-Sleep -Seconds 5
+            }
           }
+          if (-not $pronto) {
+            Write-Host "Serviços: $((Get-Service -Name '*any*' -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
+            Write-Error "AnyDesk não terminou de instalar"
+            exit 1
+          }
+          Start-Sleep -Seconds 8
+          Start-Process $exe -WindowStyle Minimized
+          Start-Sleep -Seconds 8
+          function Pegar-Id {
+            for ($i = 0; $i -lt 24; $i++) {
+              $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+              if ($svc -and $svc.Status -ne 'Running') {
+                Start-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+              }
+              $saida = (& $exe --get-id | Out-String).Trim()
+              Write-Host "Tentativa $($i+1): serviço=$($svc.Status) | AnyDesk respondeu=[$saida]"
+              if ($saida -match '^\d{6,}$') { return $saida }
+              Start-Sleep -Seconds 5
+            }
+            return $null
+          }
+          $id = Pegar-Id
           if (-not $id) { Write-Error "AnyDesk não gerou ID"; exit 1 }
-
+          $senhaArq = "$env:TEMP\ad_pw.txt"
+          [IO.File]::WriteAllText($senhaArq, "$env:AD_PW`r`n")
+          foreach ($perfil in @('', '_full_access', '_unattended_access')) {
+            Start-Process cmd.exe -ArgumentList "/c type `"$senhaArq`" | `"$exe`" --set-password $perfil" -Wait -WindowStyle Hidden
+          }
+          Remove-Item $senhaArq -Force
+          Start-Sleep -Seconds 3
+          & $exe --restart-service
+          Start-Sleep -Seconds 5
+          if (Test-Path $conf) {
+            Write-Host "Chaves no system.conf: $((Get-Content $conf | ForEach-Object { ($_ -split '=')[0] }) -join ', ')"
+          }
           "ANYDESK_ID=$id" >> $env:GITHUB_ENV
           Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID iniciou | AnyDesk $id"
-
+          $global:LASTEXITCODE = 0
+          exit 0
       - name: Preparar navegador
+        continue-on-error: true
         shell: pwsh
         run: |
-          # desliga o bloqueio de sites do Windows Server (IE ESC)
           foreach ($g in '{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}','{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}') {
             Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\$g" -Name IsInstalled -Value 0 -Force
           }
-          # Chrome já traz os codecs de vídeo da web
-          choco install googlechrome -y --no-progress
-          # liga o serviço de áudio
+          if (Test-Path 'C:\Instaladores\chrome.msi') {
+            Start-Process msiexec.exe -ArgumentList '/i "C:\Instaladores\chrome.msi" /quiet /norestart' -Wait
+          }
           Set-Service audiosrv -StartupType Automatic
           Start-Service audiosrv
           exit 0
-
-      - name: Manter ligado
+      - name: Rodar seu instalar.ps1 (se existir)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Test-Path 'C:\Jogos\instalar.ps1') {
+            Write-Host "Rodando C:\Jogos\instalar.ps1"
+            & 'C:\Jogos\instalar.ps1'
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
+      - name: Criar vigia
+        shell: pwsh
+        run: |
+          $vigia = @'
+          param([int]$Minutos = 60)
+          $limite = [DateTimeOffset]::FromUnixTimeSeconds([long](Get-Content C:\prazo.txt)).UtcDateTime
+          $fim = (Get-Date).ToUniversalTime().AddMinutes($Minutos)
+          $noLimite = $false
+          if ($fim -ge $limite) { $fim = $limite; $noLimite = $true }
+          while ((Get-Date).ToUniversalTime() -lt $fim) {
+            $svc = Get-Service -Name 'AnyDesk' -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -ne 'Running') {
+              Write-Host 'AnyDesk caiu, reiniciando...'
+              Start-Service -Name 'AnyDesk' -ErrorAction SilentlyContinue
+            }
+            Write-Host "[$(Get-Date)] Ativo"
+            $resta = ($fim - (Get-Date).ToUniversalTime()).TotalSeconds
+            if ($resta -gt 0) { Start-Sleep -Seconds ([int][Math]::Ceiling([Math]::Min(300, $resta))) }
+          }
+          if (Test-Path C:\salvar-perfil.ps1) { & C:\salvar-perfil.ps1 }
+          if ($noLimite) { 'PRAZO_OK=false' | Add-Content -Path $env:GITHUB_ENV }
+          '@
+          Set-Content -Path C:\vigia.ps1 -Value $vigia
+          $salvar = @'
+          $perfil = 'C:\Users\Skyro'
+          $base = 'C:\Jogos\_perfil'
+          if (Test-Path "$perfil\AppData") {
+            $xd = @('Temp','Cache','Code Cache','GPUCache','GrShaderCache','ShaderCache','CrashDumps','INetCache','Crashpad')
+            New-Item -ItemType Directory -Force -Path "$base\AppData" | Out-Null
+            robocopy "$perfil\AppData\Roaming" "$base\AppData\Roaming" /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD $xd | Out-Null
+            robocopy "$perfil\AppData\Local" "$base\AppData\Local" /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD "$perfil\AppData\Local\Microsoft" "$perfil\AppData\Local\Packages" $xd | Out-Null
+            $sid = (Get-LocalUser -Name 'Skyro' -ErrorAction SilentlyContinue).SID.Value
+            if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) {
+              foreach ($k in 'Software','Control Panel','Environment') {
+                $arq = "$base\reg_" + ($k -replace ' ','_') + '.reg'
+                reg export "HKU\$sid\$k" $arq /y | Out-Null
+              }
+            }
+          }
+          robocopy 'C:\Jogos' 'C:\Backup\Jogos' /MIR /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+          $mb = [int]((Get-ChildItem 'C:\Backup' -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB)
+          Write-Host "Backup guardado: $mb MB"
+          $global:LASTEXITCODE = 0
+          exit 0
+          '@
+          Set-Content -Path C:\salvar-perfil.ps1 -Value $salvar
+      - name: Mostrar acesso
         shell: pwsh
         run: |
           Write-Host "`n=== ACESSO ==="
-          Write-Host "AnyDesk ID: $env:ANYDESK_ID"
-          Write-Host "Senha: o secret ANYDESK_PASSWORD"
+          Write-Host "Código AnyDesk: $env:ANYDESK_ID"
+          Write-Host "Login do Windows: Skyro (mesma senha do AnyDesk)"
+          Write-Host "Créditos: ExtNoBrasil"
           Write-Host "==============`n"
-
-          # sai sozinho antes do limite pra dar tempo de salvar
-          $fim = (Get-Date).AddMinutes(335)
-          while ((Get-Date) -lt $fim) {
-            Write-Host "[$(Get-Date)] Ativo"
-            Start-Sleep -Seconds 300
-          }
-
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = $cs.NumberOfLogicalProcessors
+          $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB)
+          Write-Host "Máquina: $cpu núcleos, $ram GB de RAM"
+          Add-Content $env:GITHUB_STEP_SUMMARY "## PC Virtual no ar"
+          Add-Content $env:GITHUB_STEP_SUMMARY ""
+          Add-Content $env:GITHUB_STEP_SUMMARY "**Código AnyDesk:** $env:ANYDESK_ID"
+          Add-Content $env:GITHUB_STEP_SUMMARY ""
+          Add-Content $env:GITHUB_STEP_SUMMARY "**Máquina:** $cpu núcleos, $ram GB de RAM"
+          Add-Content $env:GITHUB_STEP_SUMMARY ""
+          Add-Content $env:GITHUB_STEP_SUMMARY "**Login do Windows:** Skyro (mesma senha do AnyDesk). No AnyDesk escolha **Console**."
+          Add-Content $env:GITHUB_STEP_SUMMARY ""
+          Add-Content $env:GITHUB_STEP_SUMMARY "Seus arquivos de Desktop, Documentos, Downloads e C:\Jogos são salvos sozinhos. Créditos: ExtNoBrasil"
+      - name: Ficar ligado (1/4)
+        shell: pwsh
+        run: |
+          & C:\vigia.ps1 -Minutos 90
+          exit 0
+      - name: Salvar checkpoint (1/3)
+        if: success() && env.PRAZO_OK != 'false'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Backup
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-1
+      - name: Ficar ligado (2/4)
+        shell: pwsh
+        run: |
+          & C:\vigia.ps1 -Minutos 90
+          exit 0
+      - name: Salvar checkpoint (2/3)
+        if: success() && env.PRAZO_OK != 'false'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Backup
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-2
+      - name: Ficar ligado (3/4)
+        shell: pwsh
+        run: |
+          & C:\vigia.ps1 -Minutos 90
+          exit 0
+      - name: Salvar checkpoint (3/3)
+        if: success() && env.PRAZO_OK != 'false'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Backup
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-3
+      - name: Ficar ligado (4/4)
+        shell: pwsh
+        run: |
+          & C:\vigia.ps1 -Minutos 90
+          exit 0
       - name: Registrar fim
         if: always() && env.ANYDESK_ID != ''
         shell: pwsh
         run: |
           Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID terminou"
-
-      - name: Salvar checkpoint
+      - name: Guardar perfil do Skyro
+        if: always() && env.ANYDESK_ID != ''
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (Test-Path C:\salvar-perfil.ps1) { & C:\salvar-perfil.ps1 }
+          $global:LASTEXITCODE = 0
+          exit 0
+      - name: Salvar checkpoint final
         if: always() && env.ANYDESK_ID != ''
         uses: actions/cache/save@v4
         with:
-          path: |
-            C:\Jogos
-            C:\Users\runneradmin\Desktop
-            C:\Users\runneradmin\Documents
-            C:\Users\runneradmin\Downloads
-            C:\ProgramData\AnyDesk
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}
-          
+          path: C:\Backup
+          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-final
+  religar:
+    needs: pc
+    if: needs.pc.result == 'success' && inputs.religar == true
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Disparar o próximo run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SENHA: ${{ inputs.senha }}
+          REF: ${{ github.ref_name }}
+        run: |
+          gh workflow run "PC Virtual" --ref "$REF" -f senha="$SENHA" -f religar=true
+# FIM DO ARQUIVO
