@@ -1,25 +1,42 @@
 # ============================================
-#  PC Virtual (Windows + AnyDesk)
-#  Créditos: ExtNoBrasil
+#  PC Virtual (Windows + RDP via bore) - infinito + checkpoint no cache do GitHub
+#  Conecte pelo app "Windows App" (Microsoft). Sem AnyDesk, sem Tailscale, sem MEGA.
+#  Creditos: ExtNoBrasil
+#
+#  Secret necessario (Settings > Secrets and variables > Actions > Secrets):
+#    ANYDESK_PASSWORD  senha do Windows/RDP (ou digite ao rodar)
+#  Variavel opcional (aba Variables):
+#    RDP_PORTA         porta fixa pedida ao bore.pub, ex.: 23389
+#
+#  LIMITE: o cache do GitHub guarda no maximo 10 GB por repositorio.
 # ============================================
 name: PC Virtual
 on:
   workflow_dispatch:
     inputs:
       senha:
-        description: "Senha (12+ caracteres, com maiúscula, minúscula, número e símbolo). Vazio = usa o secret ANYDESK_PASSWORD"
+        description: "Senha (12+ caracteres, com maiuscula, minuscula, numero e simbolo). Vazio = usa o secret ANYDESK_PASSWORD"
         required: false
         default: ""
       religar:
         description: "Religar sozinho quando acabar o tempo"
         type: boolean
         default: true
+
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: pc-virtual
+  cancel-in-progress: false
+
 jobs:
   pc:
     runs-on: windows-latest
     timeout-minutes: 355
+    outputs:
+      iniciou: ${{ steps.rdp.outputs.iniciou }}
     env:
       AD_PW: ${{ secrets.ANYDESK_PASSWORD || inputs.senha }}
     steps:
@@ -33,10 +50,12 @@ jobs:
             exit 1
           }
           if ($env:AD_PW.Length -lt 12) {
-            Write-Error "Senha curta demais: use 12+ caracteres com maiúscula, minúscula, número e símbolo"
+            Write-Error "Senha curta demais: use 12+ caracteres com maiuscula, minuscula, numero e simbolo"
             exit 1
           }
-          [DateTimeOffset]::UtcNow.AddMinutes(330).ToUnixTimeSeconds() | Set-Content C:\prazo.txt
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
+          [DateTimeOffset]::UtcNow.AddMinutes(325).ToUnixTimeSeconds() | Set-Content C:\prazo.txt
+
       - name: Otimizar Windows
         continue-on-error: true
         shell: pwsh
@@ -54,8 +73,9 @@ jobs:
           powercfg /change hibernate-timeout-ac 0
           $global:LASTEXITCODE = 0
           exit 0
+
       - name: Restaurar checkpoint
-        timeout-minutes: 3
+        timeout-minutes: 12
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
@@ -63,26 +83,29 @@ jobs:
           key: estado-nunca-bate
           restore-keys: |
             estado-
+
       - name: Devolver arquivos
         shell: pwsh
         run: |
-          if (Test-Path 'C:\Backup\Jogos') { robocopy 'C:\Backup\Jogos' 'C:\Jogos' /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null }
+          if (Test-Path 'C:\Backup\Jogos') {
+            robocopy 'C:\Backup\Jogos' 'C:\Jogos' /E /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+            Write-Host "Checkpoint restaurado em C:\Jogos"
+          } else {
+            Write-Host "Nenhum checkpoint anterior (primeira execucao)"
+          }
           $global:LASTEXITCODE = 0
           exit 0
-      - name: Baixar instaladores
+
+      - name: Baixar Chrome
+        continue-on-error: true
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
           New-Item -ItemType Directory -Force -Path "C:\Instaladores" | Out-Null
-          $j1 = Start-Job { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://download.anydesk.com/AnyDesk.exe' -OutFile 'C:\Instaladores\AnyDesk.exe' }
-          $j2 = Start-Job { $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' -OutFile 'C:\Instaladores\chrome.msi' }
-          Wait-Job $j1, $j2 | Receive-Job -ErrorAction SilentlyContinue
-          if (-not (Test-Path 'C:\Instaladores\AnyDesk.exe')) {
-            Write-Error "Não consegui baixar o AnyDesk"
-            exit 1
-          }
+          Invoke-WebRequest -Uri 'https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi' -OutFile 'C:\Instaladores\chrome.msi'
           exit 0
-      - name: Criar usuário do Windows
+
+      - name: Criar usuario do Windows
         shell: pwsh
         run: |
           try {
@@ -94,9 +117,10 @@ jobs:
             }
             Add-LocalGroupMember -Group "Administrators" -Member "Skyro" -ErrorAction SilentlyContinue
           } catch {
-            Write-Host "Falha ao criar o usuário (senha fraca demais?): $($_.Exception.Message)"
+            Write-Host "Falha ao criar o usuario (senha fraca demais?): $($_.Exception.Message)"
             exit 1
           }
+
       - name: Perfil do Skyro
         continue-on-error: true
         shell: pwsh
@@ -106,15 +130,15 @@ jobs:
           Add-Type -Namespace W -Name UP -MemberDefinition '[DllImport("userenv.dll", CharSet=CharSet.Unicode)] public static extern int CreateProfile([MarshalAs(UnmanagedType.LPWStr)] string sid, [MarshalAs(UnmanagedType.LPWStr)] string user, [Out] System.Text.StringBuilder path, uint cch);'
           $sb = New-Object System.Text.StringBuilder 260
           $hr = [W.UP]::CreateProfile($sid, 'Skyro', $sb, 260)
-          Write-Host "Perfil criado: $($sb.ToString()) (código $hr)"
+          Write-Host "Perfil criado: $($sb.ToString()) (codigo $hr)"
           foreach ($p in 'Desktop','Documentos','Downloads') {
             New-Item -ItemType Directory -Force -Path "C:\Jogos\$p" | Out-Null
           }
           $base = 'C:\Jogos\_perfil'
           if (Test-Path "$base\AppData") {
-            robocopy "$base\AppData\Roaming" 'C:\Users\Skyro\AppData\Roaming' /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
-            robocopy "$base\AppData\Local" 'C:\Users\Skyro\AppData\Local' /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
-            Write-Host "Configurações do Skyro restauradas"
+            robocopy "$base\AppData\Roaming" 'C:\Users\Skyro\AppData\Roaming' /E /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+            robocopy "$base\AppData\Local" 'C:\Users\Skyro\AppData\Local' /E /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+            Write-Host "Configuracoes do Skyro restauradas"
           }
           reg load HKU\SkyroTmp C:\Users\Skyro\NTUSER.DAT | Out-Null
           foreach ($f in Get-ChildItem "$base\reg_*.reg" -ErrorAction SilentlyContinue) {
@@ -140,60 +164,107 @@ jobs:
           reg unload HKU\SkyroTmp | Out-Null
           $global:LASTEXITCODE = 0
           exit 0
-      - name: Instalar AnyDesk
+
+      # ---------- RDP + TUNEL ----------
+      - name: Ligar RDP e abrir tunel
+        id: rdp
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RDP_PORTA: ${{ vars.RDP_PORTA }}
         run: |
-          $exe = "C:\AnyDesk\AnyDesk.exe"
-          Start-Process "C:\Instaladores\AnyDesk.exe" -ArgumentList '--install "C:\AnyDesk" --start-with-win --silent' -Wait
-          $conf = "C:\ProgramData\AnyDesk\system.conf"
-          $pronto = $false
-          for ($i = 0; $i -lt 24 -and -not $pronto; $i++) {
-            $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
-            if ($svc -and (Test-Path $conf)) { $pronto = $true } else {
-              Write-Host "Aguardando instalação do AnyDesk... ($($i+1))"
-              Start-Sleep -Seconds 5
-            }
+          $ProgressPreference = 'SilentlyContinue'
+
+          # 1) liga o RDP com NLA, so para o usuario Skyro, com bloqueio contra tentativas de senha
+          $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty -Path $ts -Name fDenyTSConnections -Value 0
+          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1
+          Set-ItemProperty -Path "$ts\WinStations\RDP-Tcp" -Name SecurityLayer -Value 2
+          Set-Service TermService -StartupType Automatic
+          Restart-Service TermService -Force -ErrorAction SilentlyContinue
+          Start-Service TermService -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'Skyro' -ErrorAction SilentlyContinue
+          net accounts /lockoutthreshold:5 /lockoutduration:30 /lockoutwindow:30 | Out-Null
+          $ouvindo = $false
+          for ($i = 0; $i -lt 20 -and -not $ouvindo; $i++) {
+            if (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue) { $ouvindo = $true } else { Start-Sleep -Seconds 2 }
           }
-          if (-not $pronto) {
-            Write-Host "Serviços: $((Get-Service -Name '*any*' -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
-            Write-Error "AnyDesk não terminou de instalar"
+          if (-not $ouvindo) {
+            Write-Host "::error::O RDP nao esta escutando na porta 3389"
             exit 1
           }
-          Start-Sleep -Seconds 8
-          Start-Process $exe -WindowStyle Minimized
-          Start-Sleep -Seconds 8
-          function Pegar-Id {
-            for ($i = 0; $i -lt 24; $i++) {
-              $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
-              if ($svc -and $svc.Status -ne 'Running') {
-                Start-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
-              }
-              $saida = (& $exe --get-id | Out-String).Trim()
-              Write-Host "Tentativa $($i+1): serviço=$($svc.Status) | AnyDesk respondeu=[$saida]"
-              if ($saida -match '^\d{6,}$') { return $saida }
-              Start-Sleep -Seconds 5
+          Write-Host "RDP ligado (porta 3389, so acessivel pelo tunel)"
+
+          # 2) instala o bore (cliente do tunel TCP)
+          New-Item -ItemType Directory -Force -Path C:\bore | Out-Null
+          $exe = 'C:\bore\bore.exe'
+          try {
+            $hdr = @{ 'User-Agent' = 'pc-virtual' }
+            if ($env:GH_TOKEN) { $hdr['Authorization'] = "Bearer $env:GH_TOKEN" }
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/ekzhang/bore/releases/latest' -Headers $hdr
+            $asset = $rel.assets | Where-Object { $_.name -match 'windows' -and $_.name -match '\.zip$' } | Select-Object -First 1
+            if (-not $asset) { throw 'release sem arquivo para Windows' }
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile C:\bore\bore.zip
+            Expand-Archive C:\bore\bore.zip -DestinationPath C:\bore\tmp -Force
+            Copy-Item (Get-ChildItem C:\bore\tmp -Recurse -Filter bore.exe | Select-Object -First 1).FullName $exe -Force
+          } catch {
+            Write-Host "Download do bore falhou ($($_.Exception.Message)), compilando com cargo (demora alguns minutos)..."
+            cargo install bore-cli --locked --root C:\bore\cargo
+            $c = Get-ChildItem C:\bore\cargo\bin -Filter bore.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($c) { Copy-Item $c.FullName $exe -Force }
+          }
+          if (-not (Test-Path $exe)) {
+            Write-Host "::error::Nao consegui instalar o bore"
+            exit 1
+          }
+
+          # 3) script que abre (ou reabre) o tunel e devolve o endereco
+          $tunel = @'
+          param([string]$Porta = '0')
+          $exe = 'C:\bore\bore.exe'
+          Get-Process bore -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\bore.out, C:\bore.err -Force -ErrorAction SilentlyContinue
+          $argv = @('local', '3389', '--to', 'bore.pub')
+          if ($Porta -and $Porta -ne '0') { $argv += @('--port', $Porta) }
+          Start-Process -FilePath $exe -ArgumentList $argv -RedirectStandardOutput C:\bore.out -RedirectStandardError C:\bore.err -WindowStyle Hidden
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 2
+            $txt = ''
+            foreach ($f in 'C:\bore.out', 'C:\bore.err') {
+              if (Test-Path $f) { $txt += (Get-Content $f -Raw -ErrorAction SilentlyContinue) }
             }
-            return $null
+            if ($txt -match 'bore\.pub:(\d+)') { return "bore.pub:$($Matches[1])" }
           }
-          $id = Pegar-Id
-          if (-not $id) { Write-Error "AnyDesk não gerou ID"; exit 1 }
-          $senhaArq = "$env:TEMP\ad_pw.txt"
-          [IO.File]::WriteAllText($senhaArq, "$env:AD_PW`r`n")
-          foreach ($perfil in @('', '_full_access', '_unattended_access')) {
-            Start-Process cmd.exe -ArgumentList "/c type `"$senhaArq`" | `"$exe`" --set-password $perfil" -Wait -WindowStyle Hidden
+          return $null
+          '@
+          Set-Content -Path C:\tunel.ps1 -Value $tunel
+
+          # 4) abre o tunel (ate 3 tentativas)
+          $p = '0'
+          if ($env:RDP_PORTA -match '^\d{4,5}$') { $p = $env:RDP_PORTA }
+          $end = $null
+          for ($t = 1; $t -le 3 -and -not $end; $t++) {
+            $end = & C:\tunel.ps1 -Porta $p
+            if (-not $end -and $p -ne '0') {
+              Write-Host "Porta $p indisponivel, pedindo uma aleatoria..."
+              $end = & C:\tunel.ps1 -Porta '0'
+            }
+            if (-not $end) { Write-Host "Tentativa $t do tunel falhou"; Start-Sleep -Seconds 10 }
           }
-          Remove-Item $senhaArq -Force
-          Start-Sleep -Seconds 3
-          & $exe --restart-service
-          Start-Sleep -Seconds 5
-          if (Test-Path $conf) {
-            Write-Host "Chaves no system.conf: $((Get-Content $conf | ForEach-Object { ($_ -split '=')[0] }) -join ', ')"
+          if (-not $end) {
+            foreach ($f in 'C:\bore.out', 'C:\bore.err') { if (Test-Path $f) { Write-Host "--- $f"; Get-Content $f } }
+            Write-Host "::error::O bore nao abriu o tunel (bore.pub fora do ar?). Rode de novo em alguns minutos."
+            exit 1
           }
-          "ANYDESK_ID=$id" >> $env:GITHUB_ENV
-          Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID iniciou | AnyDesk $id"
+          Set-Content C:\rdp_porta.txt (($end -split ':')[1])
+          "RDP_ENDERECO=$end" >> $env:GITHUB_ENV
+          "iniciou=true" >> $env:GITHUB_OUTPUT
+          Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID iniciou | RDP $end"
+          Write-Host "Tunel aberto: $end"
           $global:LASTEXITCODE = 0
           exit 0
-      - name: Preparar navegador
+
+      - name: Preparar navegador e audio
         continue-on-error: true
         shell: pwsh
         run: |
@@ -206,6 +277,7 @@ jobs:
           Set-Service audiosrv -StartupType Automatic
           Start-Service audiosrv
           exit 0
+
       - name: Rodar seu instalar.ps1 (se existir)
         continue-on-error: true
         shell: pwsh
@@ -216,7 +288,8 @@ jobs:
           }
           $global:LASTEXITCODE = 0
           exit 0
-      - name: Criar vigia
+
+      - name: Criar vigia e salvador
         shell: pwsh
         run: |
           $vigia = @'
@@ -226,27 +299,43 @@ jobs:
           $noLimite = $false
           if ($fim -ge $limite) { $fim = $limite; $noLimite = $true }
           while ((Get-Date).ToUniversalTime() -lt $fim) {
-            $svc = Get-Service -Name 'AnyDesk' -ErrorAction SilentlyContinue
+            $svc = Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
             if ($svc -and $svc.Status -ne 'Running') {
-              Write-Host 'AnyDesk caiu, reiniciando...'
-              Start-Service -Name 'AnyDesk' -ErrorAction SilentlyContinue
+              Write-Host 'RDP caiu, reiniciando...'
+              Start-Service -Name 'TermService' -ErrorAction SilentlyContinue
+            }
+            if (-not (Get-Process bore -ErrorAction SilentlyContinue)) {
+              Write-Host 'Tunel caiu, reabrindo...'
+              $p = '0'
+              if (Test-Path C:\rdp_porta.txt) { $p = (Get-Content C:\rdp_porta.txt -Raw).Trim() }
+              $end = & C:\tunel.ps1 -Porta $p
+              if (-not $end -and $p -ne '0') { $end = & C:\tunel.ps1 -Porta '0' }
+              if ($end) {
+                Set-Content C:\rdp_porta.txt (($end -split ':')[1])
+                Write-Host "::notice::Novo endereco RDP: $end"
+                Add-Content $env:GITHUB_STEP_SUMMARY "- [$(Get-Date -Format 'HH:mm')] Tunel reaberto, novo endereco: **$end**"
+              } else {
+                Write-Host '::warning::Nao consegui reabrir o tunel (bore.pub fora do ar?), tentando de novo no proximo ciclo'
+              }
             }
             Write-Host "[$(Get-Date)] Ativo"
             $resta = ($fim - (Get-Date).ToUniversalTime()).TotalSeconds
-            if ($resta -gt 0) { Start-Sleep -Seconds ([int][Math]::Ceiling([Math]::Min(300, $resta))) }
+            if ($resta -gt 0) { Start-Sleep -Seconds ([int][Math]::Ceiling([Math]::Min(120, $resta))) }
           }
           if (Test-Path C:\salvar-perfil.ps1) { & C:\salvar-perfil.ps1 }
           if ($noLimite) { 'PRAZO_OK=false' | Add-Content -Path $env:GITHUB_ENV }
           '@
           Set-Content -Path C:\vigia.ps1 -Value $vigia
           $salvar = @'
+          $ErrorActionPreference = 'Continue'
           $perfil = 'C:\Users\Skyro'
           $base = 'C:\Jogos\_perfil'
+          New-Item -ItemType Directory -Force -Path 'C:\Backup\Jogos' | Out-Null
           if (Test-Path "$perfil\AppData") {
-            $xd = @('Temp','Cache','Code Cache','GPUCache','GrShaderCache','ShaderCache','CrashDumps','INetCache','Crashpad')
+            $xd = @('Temp','Cache','Code Cache','GPUCache','GrShaderCache','ShaderCache','CrashDumps','INetCache','Crashpad','Service Worker','Application Data','History','Temporary Internet Files')
             New-Item -ItemType Directory -Force -Path "$base\AppData" | Out-Null
-            robocopy "$perfil\AppData\Roaming" "$base\AppData\Roaming" /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD $xd | Out-Null
-            robocopy "$perfil\AppData\Local" "$base\AppData\Local" /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD "$perfil\AppData\Local\Microsoft" "$perfil\AppData\Local\Packages" $xd | Out-Null
+            robocopy "$perfil\AppData\Roaming" "$base\AppData\Roaming" /MIR /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD $xd | Out-Null
+            robocopy "$perfil\AppData\Local" "$base\AppData\Local" /MIR /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP /XD "$perfil\AppData\Local\Microsoft" "$perfil\AppData\Local\Packages" $xd | Out-Null
             $sid = (Get-LocalUser -Name 'Skyro' -ErrorAction SilentlyContinue).SID.Value
             if ($sid -and (Test-Path "Registry::HKEY_USERS\$sid")) {
               foreach ($k in 'Software','Control Panel','Environment') {
@@ -256,106 +345,41 @@ jobs:
             }
           }
           robocopy 'C:\Jogos' 'C:\Backup\Jogos' /MIR /XJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
-          $mb = [int]((Get-ChildItem 'C:\Backup' -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1MB)
-          Write-Host "Backup guardado: $mb MB"
+          $arqs = Get-ChildItem 'C:\Backup' -Recurse -File -Force -ErrorAction SilentlyContinue
+          $mb = [int](($arqs | Measure-Object Length -Sum).Sum / 1MB)
+          $qtd = ($arqs | Measure-Object).Count
+          Write-Host "Backup pronto para o cache: $mb MB em $qtd arquivos"
+          "BACKUP_MB=$mb" | Add-Content -Path $env:GITHUB_ENV
+          Add-Content $env:GITHUB_STEP_SUMMARY "- [$(Get-Date -Format 'HH:mm')] Backup local: $mb MB em $qtd arquivos"
+          if ($mb -gt 9800) {
+            Write-Host "::warning::Backup com $mb MB passa do limite de 10 GB do cache do GitHub. O checkpoint NAO sera salvo. Apague arquivos grandes de C:\Jogos."
+          } elseif ($mb -gt 2500) {
+            Write-Host "::warning::Backup com $mb MB. Acima de 2,5 GB so o checkpoint final e salvo (limite de 10 GB do cache)."
+          }
           $global:LASTEXITCODE = 0
           exit 0
           '@
           Set-Content -Path C:\salvar-perfil.ps1 -Value $salvar
+
       - name: Mostrar acesso
         shell: pwsh
         run: |
-          Write-Host "`n=== ACESSO ==="
-          Write-Host "Código AnyDesk: $env:ANYDESK_ID"
-          Write-Host "Login do Windows: Skyro (mesma senha do AnyDesk)"
-          Write-Host "Créditos: ExtNoBrasil"
-          Write-Host "==============`n"
+          Write-Host "`n=== ACESSO (app Windows App) ==="
+          Write-Host "Endereco do PC: $env:RDP_ENDERECO"
+          Write-Host "Usuario: Skyro"
+          Write-Host "Senha: a mesma do secret ANYDESK_PASSWORD (ou a digitada ao rodar)"
+          Write-Host "Creditos: ExtNoBrasil"
+          Write-Host "=================================`n"
           $cs = Get-CimInstance Win32_ComputerSystem
           $cpu = $cs.NumberOfLogicalProcessors
           $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB)
-          Write-Host "Máquina: $cpu núcleos, $ram GB de RAM"
+          Write-Host "Maquina: $cpu nucleos, $ram GB de RAM"
           Add-Content $env:GITHUB_STEP_SUMMARY "## PC Virtual no ar"
           Add-Content $env:GITHUB_STEP_SUMMARY ""
-          Add-Content $env:GITHUB_STEP_SUMMARY "**Código AnyDesk:** $env:ANYDESK_ID"
+          Add-Content $env:GITHUB_STEP_SUMMARY "**Endereco (Windows App > Adicionar PC):** ``$env:RDP_ENDERECO``"
           Add-Content $env:GITHUB_STEP_SUMMARY ""
-          Add-Content $env:GITHUB_STEP_SUMMARY "**Máquina:** $cpu núcleos, $ram GB de RAM"
+          Add-Content $env:GITHUB_STEP_SUMMARY "**Usuario:** Skyro (a senha e a mesma do secret ANYDESK_PASSWORD)"
           Add-Content $env:GITHUB_STEP_SUMMARY ""
-          Add-Content $env:GITHUB_STEP_SUMMARY "**Login do Windows:** Skyro (mesma senha do AnyDesk). No AnyDesk escolha **Console**."
+          Add-Content $env:GITHUB_STEP_SUMMARY "**Maquina:** $cpu nucleos, $ram GB de RAM"
           Add-Content $env:GITHUB_STEP_SUMMARY ""
-          Add-Content $env:GITHUB_STEP_SUMMARY "Seus arquivos de Desktop, Documentos, Downloads e C:\Jogos são salvos sozinhos. Créditos: ExtNoBrasil"
-      - name: Ficar ligado (1/4)
-        shell: pwsh
-        run: |
-          & C:\vigia.ps1 -Minutos 90
-          exit 0
-      - name: Salvar checkpoint (1/3)
-        if: success() && env.PRAZO_OK != 'false'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: C:\Backup
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-1
-      - name: Ficar ligado (2/4)
-        shell: pwsh
-        run: |
-          & C:\vigia.ps1 -Minutos 90
-          exit 0
-      - name: Salvar checkpoint (2/3)
-        if: success() && env.PRAZO_OK != 'false'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: C:\Backup
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-2
-      - name: Ficar ligado (3/4)
-        shell: pwsh
-        run: |
-          & C:\vigia.ps1 -Minutos 90
-          exit 0
-      - name: Salvar checkpoint (3/3)
-        if: success() && env.PRAZO_OK != 'false'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: C:\Backup
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-3
-      - name: Ficar ligado (4/4)
-        shell: pwsh
-        run: |
-          & C:\vigia.ps1 -Minutos 90
-          exit 0
-      - name: Registrar fim
-        if: always() && env.ANYDESK_ID != ''
-        shell: pwsh
-        run: |
-          Add-Content "C:\Jogos\historico.txt" "[$(Get-Date)] Run $env:GITHUB_RUN_ID terminou"
-      - name: Guardar perfil do Skyro
-        if: always() && env.ANYDESK_ID != ''
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          if (Test-Path C:\salvar-perfil.ps1) { & C:\salvar-perfil.ps1 }
-          $global:LASTEXITCODE = 0
-          exit 0
-      - name: Salvar checkpoint final
-        if: always() && env.ANYDESK_ID != ''
-        uses: actions/cache/save@v4
-        with:
-          path: C:\Backup
-          key: estado-${{ github.run_id }}-${{ github.run_attempt }}-final
-  religar:
-    needs: pc
-    if: needs.pc.result == 'success' && inputs.religar == true
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Disparar o próximo run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          SENHA: ${{ inputs.senha }}
-          REF: ${{ github.ref_name }}
-        run: |
-          gh workflow run "PC Virtual" --ref "$REF" -f senha="$SENHA" -f religar=true
-# FIM DO ARQUIVO
+          Add-Content $env:GITHUB_STEP_SUMMARY "Seus arquivos de C:\Jogos (Desktop, Documentos, Download
